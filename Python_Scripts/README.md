@@ -2,7 +2,7 @@
 
 **Unified data acquisition, processing, and coincidence analysis for Correlation Plenoptic Imaging with entangled photons.**
 
-Developed at the Quantum Optics Technologies (QuOT) Laboratory, Dipartimento Interateneo di Fisica, Università degli Studi di Bari Aldo Moro. Funded under NQSTI — National Quantum Science and Technology Institute (PE0000023, Spoke 4), PNRR / NextGenerationEU.
+Developed at the Quantum Optics Technologies (QuOT) Laboratory, Dipartimento Interateneo di Fisica, Università degli Studi di Bari Aldo Moro.
 
 ---
 
@@ -88,7 +88,7 @@ At 0.8% PDE and 19.48% fill factor, coincident detection of both signal and idle
 
 ---
 
-## Project structure
+## Program structure
 
 ```
 superellen_cpi/
@@ -292,34 +292,14 @@ Numba is optional. If not installed, the application falls back to pure NumPy im
 
 ---
 
-## References
-
-1. F. V. Pepe, F. Di Lena, A. Mazzilli, E. Edrei, A. Garuccio, G. Scarcelli, and M. D'Angelo, "Diffraction-limited plenoptic imaging with correlated light," *Physical Review Letters* **119**, 243602 (2017).
-
-2. F. Di Lena, F. V. Pepe, A. Garuccio, and M. D'Angelo, "Correlation plenoptic imaging with entangled photons," *Technologies* **4**, 17 (2016). [arXiv:1606.02263]
-
-3. L. Gasparini *et al.*, "Scalable, multi-functional CMOS SPAD arrays for scientific imaging," *Image Sensors Workshop* (2020). [SuperEllen / SuperTwins sensor specifications]
-
-4. F. V. Pepe *et al.*, "Correlation Plenoptic Imaging with entangled photons," Supplemental Material, *Physical Review Letters* **119**, 243602 (2017).
-
-5. T. B. Pittman, "Two-photon geometric optics," Ph.D. thesis, University of Maryland, Baltimore County (1996).
-
----
-
 ## Authors and acknowledgements
 
 **Development**: QuOT Laboratory, Dipartimento Interateneo di Fisica, Università degli Studi di Bari Aldo Moro.
 
 **Principal Investigator**: Prof. Milena D'Angelo.
 
-**Supervisor**: Fabrizio Sgobba.
+**Research Fellows**: Dr. Davide Giannella, Dot.. Rajdeep Mukherjee
 
-**Sensor development**: Fondazione Bruno Kessler (FBK), Trento, Italy. The original MATLAB correlation analysis script (`ReadZipData.m`) was developed by FBK.
-
-**Funding**: This work is supported by NQSTI — National Quantum Science and Technology Institute (PE0000023, Spoke 4), funded by the European Union under NextGenerationEU through the Italian PNRR (Piano Nazionale di Ripresa e Resilienza).
-
----
-
-## License
+**Sensor development**: Fondazione Bruno Kessler (FBK), Trento, Italy.
 
 This software is developed for internal use within the NQSTI project consortium. Distribution and licensing terms are subject to the NQSTI consortium agreement and Università degli Studi di Bari institutional policies. The Opal Kelly FrontPanel SDK is proprietary software subject to Opal Kelly's license terms and cannot be redistributed with this application.
