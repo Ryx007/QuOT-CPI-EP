@@ -68,16 +68,31 @@ class TimingDefaults:
     # Output trigger to laser
     laser_to_gate_delay_ns: float = 10.0
 
-    # Input trigger from reference
-    external_sync: bool = False           # "No external sync" in LabView
+    # Input trigger from reference (SuperAlice clock input)
+    external_sync: bool = False           # "No external sync" in LabView (default)
     ext_polarity_rising: bool = True      # "Rising" polarity
     ext_delay_ps: float = 300.0
 
-    # Trigger mode for dual-sensor synchronization
-    # 'master'  = generate trigger output for the other board
-    # 'slave'   = accept external trigger from master board
-    # 'internal'= free-running internal clock (single-sensor only)
-    trigger_mode: str = 'internal'
+    # ── Synchronisation architecture ──
+    # A standalone SuperAlice board (firmware pre-loaded, no USB connection
+    # to any PC) provides the common clock and gate signals to both
+    # SuperEllen sensors via BNC cables:
+    #
+    #   SuperAlice LASER (BNC)     → T-split → Sensor 1 & Sensor 2
+    #   SuperAlice CLK SYNCH OUT   → BNC     → one sensor
+    #   SuperAlice CLK SYNCH IN    → BNC     → other sensor
+    #
+    # Both sensors receive the same frame clock from the SuperAlice,
+    # so their uint64 frame timestamps are inherently synchronised.
+    # Frame matching in software is exact (timestamp equality).
+    #
+    # Each SuperEllen sensor has its own Opal Kelly FPGA and its own
+    # USB connection to a PC. Currently two PCs are used (one per sensor);
+    # this software can consolidate both onto a single PC.
+    #
+    # The "external sync" setting controls whether the SuperEllen sensor
+    # locks to the SuperAlice clock (True = normal CPI operation) or
+    # runs on its own internal oscillator (False = standalone testing).
 
 
 # ── Advanced controls: DAC and digital trimmer settings ─────────────────────
@@ -142,12 +157,16 @@ class GUIDefaults:
 
 
 # ── Opal Kelly FrontPanel endpoint address map ──────────────────────────────
-# These must match the SuperAlice FPGA firmware register definitions.
-# Addresses are placeholders — update from the actual firmware documentation.
+# These must match the SuperEllen Opal Kelly FPGA firmware register definitions.
+# The SuperAlice is a standalone clock board and is not addressed by this software.
 @dataclass
 class FPGAEndpoints:
     """
-    Opal Kelly FrontPanel endpoint address map for the SuperAlice FPGA.
+    Opal Kelly FrontPanel endpoint address map for the SuperEllen FPGA.
+
+    Each SuperEllen sensor board has its own Opal Kelly FPGA with these
+    endpoints. The SuperAlice board is standalone (no USB) and is not
+    controlled by the FrontPanel SDK.
 
     WireIn  addresses: 0x00 – 0x1F  (host → FPGA, latched)
     WireOut addresses: 0x20 – 0x3F  (FPGA → host, latched)
@@ -156,8 +175,8 @@ class FPGAEndpoints:
     PipeOut           : 0x80 – 0x9F  (FPGA → host, streaming)
     BTPipeOut         : 0xA0 – 0xBF  (FPGA → host, block-throttled)
 
-    NOTE: The actual addresses must be confirmed from the SuperAlice
-    firmware source (Verilog/VHDL). The values below are best-guess
+    NOTE: The actual addresses must be confirmed from the SuperEllen
+    Opal Kelly firmware source. The values below are best-guess
     assignments based on the LabView block diagram structure.
     """
     # ── WireIn (control registers) ──
@@ -217,10 +236,13 @@ class SystemConfig:
     fpga: FPGAEndpoints = field(default_factory=FPGAEndpoints)
     pixel_mask: PixelMask = field(default_factory=PixelMask)
 
-    # Board identification
+    # Board identification (each SuperEllen sensor has its own Opal Kelly FPGA)
     board_a_serial: str = ''              # Opal Kelly serial for Sensor 1
     board_b_serial: str = ''              # Opal Kelly serial for Sensor 2
-    bitfile_path: str = 'superalice.bit'  # FPGA bitfile
+    bitfile_path: str = ''                # SuperEllen Opal Kelly FPGA bitfile
+    # Note: The SuperAlice board has its firmware pre-loaded and does not
+    # connect to any PC. Only the SuperEllen Opal Kelly FPGAs are configured
+    # from the PC via the FrontPanel SDK.
 
     def save(self, path: str):
         """Save configuration to YAML file."""

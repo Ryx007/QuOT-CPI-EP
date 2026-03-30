@@ -5,8 +5,9 @@ SuperEllen CPI Acquisition System
 Python replacement for lvSuperEllenNew.vi (LabView)
 
 Unified data acquisition, processing, and coincidence analysis
-for dual SuperEllen 32×32 SPAD sensor arrays on the SuperAlice
-FPGA platform (Opal Kelly FrontPanel SDK).
+for dual SuperEllen 32×32 SPAD sensor arrays, synchronised by a
+standalone SuperAlice clock distribution board. Each SuperEllen
+sensor connects to the PC via its own Opal Kelly FPGA (USB).
 
 Usage:
     # Mock mode (no hardware — for GUI development and testing)
@@ -16,13 +17,16 @@ Usage:
     python main.py
 
     # Specify board serials and bitfile
-    python main.py --board-a ABC123 --board-b DEF456 --bitfile superalice.bit
+    python main.py --board-a ABC123 --board-b DEF456 --bitfile superellen.bit
 
     # Load configuration from YAML
     python main.py --config my_config.yaml
 
     # Offline processing of saved .bin files
     python main.py --offline --dir-a sensor_1/ --dir-b sensor_2/
+
+Author: QuOT Laboratory, Università degli Studi di Bari
+Project: NQSTI PE0000023 — Spoke 4
 """
 
 import argparse
@@ -168,8 +172,8 @@ def main():
                         help='Serial number of Sensor 1 board')
     parser.add_argument('--board-b', type=str, default='',
                         help='Serial number of Sensor 2 board')
-    parser.add_argument('--bitfile', type=str, default='superalice.bit',
-                        help='FPGA bitfile path')
+    parser.add_argument('--bitfile', type=str, default='',
+                        help='SuperEllen Opal Kelly FPGA bitfile path')
     parser.add_argument('--config', type=str, default='',
                         help='Configuration YAML file')
     parser.add_argument('--log-level', type=str, default='INFO',

@@ -246,28 +246,39 @@ class ControlsTab(QWidget):
         tog.addWidget(self.spin_gate_delay, 0, 1)
         top.addWidget(trig_out_grp)
 
-        # Input trigger group
-        trig_in_grp = QGroupBox("Input trigger from reference")
-        tig = QGridLayout(trig_in_grp)
-        self.combo_ext_sync = QComboBox()
-        self.combo_ext_sync.addItems([
+        # Input trigger / synchronisation group
+        # Matches LabView "Input trigger from reference" section.
+        # The SuperAlice board (standalone, no USB) distributes a common
+        # clock to both SuperEllen sensors via BNC cables. This control
+        # sets whether the sensor locks to that external clock or runs
+        # on its own internal oscillator.
+        sync_grp = QGroupBox("Input trigger from reference")
+        tig = QGridLayout(sync_grp)
+        self.combo_sync_mode = QComboBox()
+        self.combo_sync_mode.addItems([
             "No external sync",
-            "Master (output trigger)",
-            "Slave (receive trigger)",
-            "External (function gen)"
+            "External sync (SuperAlice clock)",
         ])
+        self.combo_sync_mode.setCurrentIndex(0)
+        self.combo_sync_mode.setToolTip(
+            "No external sync: sensor runs on its internal oscillator.\n"
+            "Use for single-sensor testing (DCR maps, TDC calibration).\n\n"
+            "External sync: sensor locks to the SuperAlice clock\n"
+            "distributed via BNC. Required for dual-sensor CPI operation\n"
+            "so that both sensors produce identical frame timestamps."
+        )
         self.combo_ext_polarity = QComboBox()
         self.combo_ext_polarity.addItems(["Rising", "Falling"])
         self.spin_ext_delay = QDoubleSpinBox()
         self.spin_ext_delay.setRange(0, 100000)
         self.spin_ext_delay.setValue(300.0)
         self.spin_ext_delay.setSuffix(" ps")
-        tig.addWidget(self.combo_ext_sync, 0, 0, 1, 2)
+        tig.addWidget(self.combo_sync_mode, 0, 0, 1, 2)
         tig.addWidget(QLabel("Ext polarity"), 1, 0)
         tig.addWidget(self.combo_ext_polarity, 1, 1)
         tig.addWidget(QLabel("Ext delay"), 2, 0)
         tig.addWidget(self.spin_ext_delay, 2, 1)
-        top.addWidget(trig_in_grp)
+        top.addWidget(sync_grp)
 
         # Status LEDs
         led_group = QVBoxLayout()
@@ -782,10 +793,33 @@ class MainWindow(QMainWindow):
         if self._acquiring:
             return
 
-        # Configure boards
         board_a = self.board_mgr.board_a
         board_b = self.board_mgr.board_b
 
+        # ── Configure synchronisation ──
+        # The SuperAlice board (standalone, no USB) distributes a common
+        # clock to both SuperEllen sensors via BNC cables. The sync_mode
+        # setting controls whether each sensor locks to that external clock
+        # or runs on its own internal oscillator.
+        #   sync_mode 0 = "No external sync"  (internal oscillator)
+        #   sync_mode 1 = "External sync"     (lock to SuperAlice clock)
+        # Both sensors should use the same setting.
+        sync_mode = self.controls_tab.combo_sync_mode.currentIndex()
+        rising = self.controls_tab.combo_ext_polarity.currentText() == "Rising"
+        delay_ps = self.controls_tab.spin_ext_delay.value()
+        use_external = (sync_mode == 1)
+
+        if board_a:
+            board_a.set_trigger_config(external=use_external, rising=rising, delay_ps=delay_ps)
+        if board_b:
+            board_b.set_trigger_config(external=use_external, rising=rising, delay_ps=delay_ps)
+
+        if use_external:
+            logger.info("Sync: both sensors locked to SuperAlice external clock")
+        else:
+            logger.info("Sync: internal oscillator (standalone / single-sensor mode)")
+
+        # ── Start acquisition on both boards ──
         if board_a:
             board_a.start_acquisition()
         if board_b:

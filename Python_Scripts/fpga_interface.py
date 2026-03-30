@@ -1,13 +1,17 @@
 """
 SuperEllen CPI — FPGA Interface Layer
 =======================================
-Wraps the Opal Kelly FrontPanel SDK for communication with the SuperAlice
-FPGA board. Provides a MockFPGA class for GUI development and testing
-without hardware.
+Wraps the Opal Kelly FrontPanel SDK for communication with the SuperEllen
+sensor boards. Each SuperEllen sensor has its own Opal Kelly FPGA module
+and its own USB connection to a PC.
+
+The SuperAlice board is a standalone clock/trigger distribution unit with
+pre-loaded firmware and no USB connection. It is not controlled by this
+software — it provides synchronisation hardware for both sensors via BNC.
 
 Usage:
-    # Real hardware
-    board = FPGABoard(serial='ABC123', bitfile='superalice.bit', config=cfg)
+    # Real hardware (one instance per SuperEllen sensor)
+    board = FPGABoard(serial='ABC123', bitfile='superellen.bit', config=cfg)
 
     # Mock for development
     board = MockFPGABoard(config=cfg)
@@ -131,7 +135,15 @@ class FPGAInterface(ABC):
 
     @abstractmethod
     def set_trigger_config(self, external: bool, rising: bool, delay_ps: float):
-        """Configure trigger input."""
+        """
+        Configure the sensor's external sync / trigger input.
+
+        Args:
+            external: True  = lock to SuperAlice external clock (CPI operation).
+                      False = use internal oscillator (standalone testing).
+            rising:   True = trigger on rising edge, False = falling edge.
+            delay_ps: fine delay in picoseconds applied to the trigger path.
+        """
         ...
 
     @property
@@ -148,14 +160,17 @@ class FPGAInterface(ABC):
 # ── Real FPGA board via Opal Kelly FrontPanel ────────────────────────────────
 class FPGABoard(FPGAInterface):
     """
-    Controls a SuperAlice FPGA board through the Opal Kelly FrontPanel SDK.
+    Controls a SuperEllen sensor board through its Opal Kelly FrontPanel SDK.
+
+    Each SuperEllen sensor has its own Opal Kelly FPGA and USB connection.
+    The SuperAlice board is standalone and not controlled by this class.
 
     Thread safety: all API calls are serialized through self._lock.
     Different FPGABoard instances (different physical boards) can be
     used from different threads without cross-instance locking.
     """
 
-    def __init__(self, serial: str = '', bitfile: str = 'superalice.bit',
+    def __init__(self, serial: str = '', bitfile: str = '',
                  config: Optional[SystemConfig] = None):
         self._serial = serial
         self._bitfile = bitfile
@@ -312,13 +327,15 @@ class FPGABoard(FPGAInterface):
     def set_trigger_config(self, external: bool, rising: bool, delay_ps: float):
         config_word = 0
         if external:
-            config_word |= 0x01
+            config_word |= 0x01  # bit 0: lock to SuperAlice external clock
         if rising:
-            config_word |= 0x02
+            config_word |= 0x02  # bit 1: trigger on rising edge
         delay_code = int(delay_ps / 50)  # assume 50ps step size
         config_word |= (delay_code & 0xFF) << 8
         self.set_wire(self._ep.WIRE_IN_TRIGGER_CONFIG, config_word)
-        logger.info(f"Trigger: ext={external}, rising={rising}, delay={delay_ps}ps")
+        mode = "external sync (SuperAlice clock)" if external else "internal oscillator"
+        edge = "rising" if rising else "falling"
+        logger.info(f"Trigger [{self._serial}]: {mode}, {edge} edge, delay={delay_ps}ps")
 
     @property
     def is_open(self) -> bool:
@@ -329,11 +346,35 @@ class FPGABoard(FPGAInterface):
         return self._serial
 
 
+# ── Shared mock clock (simulates SuperAlice clock distribution) ─────────
+# Both mock sensors reference this common start time so their timestamps
+# are synchronised, just as the real SuperAlice synchronises both sensors.
+_mock_shared_clock_origin: float = 0.0
+
+
+def _get_mock_clock_origin() -> float:
+    """Get or initialise the shared mock clock origin."""
+    global _mock_shared_clock_origin
+    if _mock_shared_clock_origin == 0.0:
+        _mock_shared_clock_origin = time.time()
+    return _mock_shared_clock_origin
+
+
+def _reset_mock_clock():
+    """Reset the shared mock clock (call when starting acquisition)."""
+    global _mock_shared_clock_origin
+    _mock_shared_clock_origin = time.time()
+
+
 # ── Mock FPGA board for development without hardware ────────────────────────
 class MockFPGABoard(FPGAInterface):
     """
-    Simulates a SuperAlice board generating synthetic SPAD data.
+    Simulates a SuperEllen sensor board generating synthetic SPAD data.
     Produces realistic zero-suppressed frames with configurable photon rate.
+
+    Both mock sensors share a common clock origin (simulating the SuperAlice
+    clock distribution), so their frame timestamps are synchronised and
+    frame matching produces exact pairs — just like the real hardware.
     """
 
     def __init__(self, sensor_id: int = 1,
@@ -378,7 +419,7 @@ class MockFPGABoard(FPGAInterface):
 
     def start_acquisition(self):
         self._running = True
-        self._start_time = time.time()
+        self._start_time = _get_mock_clock_origin()
         self._frame_counter = 0
 
     def stop_acquisition(self):
@@ -502,8 +543,13 @@ class MockFPGABoard(FPGAInterface):
 # ── Board manager: handles dual-board enumeration and assignment ────────────
 class BoardManager:
     """
-    Manages one or two SuperAlice FPGA boards.
-    Supports both real hardware and mock mode.
+    Manages one or two SuperEllen sensor boards (each with its own Opal
+    Kelly FPGA and USB connection).
+
+    Hardware topology:
+        SuperAlice (standalone, no USB) provides clock via BNC to both sensors.
+        Each SuperEllen sensor has its own Opal Kelly USB → PC connection.
+        Currently two PCs are used; this software can run both from one PC.
     """
 
     def __init__(self, config: SystemConfig, mock: bool = False):
@@ -514,10 +560,11 @@ class BoardManager:
 
     def discover_and_open(self) -> int:
         """
-        Discover connected boards and open them.
+        Discover connected SuperEllen boards and open them.
         Returns the number of boards successfully opened.
         """
         if self.mock:
+            _reset_mock_clock()  # shared clock origin for both mock sensors
             self.board_a = MockFPGABoard(
                 sensor_id=1, photon_rate=50.0, config=self.config
             )
@@ -558,7 +605,8 @@ class BoardManager:
 
         except ImportError:
             logger.error("Opal Kelly SDK not installed — falling back to mock mode")
-            return self.discover_and_open.__wrapped__(self)  # retry in mock
+            self.mock = True
+            return self.discover_and_open()
 
     def close_all(self):
         if self.board_a:
