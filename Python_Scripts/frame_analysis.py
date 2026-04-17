@@ -29,10 +29,10 @@ A matched FramePair adds coincidence analysis:
 """
 
 import logging
-from dataclasses import dataclass, field
-from typing import Optional, Tuple, List, Dict
 from collections import deque
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 
@@ -43,16 +43,18 @@ logger = logging.getLogger(__name__)
 # Data Structures
 # ═══════════════════════════════════════════════════════════════════════════════
 
+
 @dataclass
 class FrameRecord:
     """A single frame from one sensor."""
+
     frame_id: int
-    timestamp: int            # uint64 FPGA clock ticks
+    timestamp: int  # uint64 FPGA clock ticks
     n_photons: int
-    rows: np.ndarray          # uint8[n_photons]
-    cols: np.ndarray          # uint8[n_photons]
-    tdcs: np.ndarray          # uint8[n_photons]
-    sensor_id: int = 1        # 1 or 2
+    rows: np.ndarray  # uint8[n_photons]
+    cols: np.ndarray  # uint8[n_photons]
+    tdcs: np.ndarray  # uint8[n_photons]
+    sensor_id: int = 1  # 1 or 2
 
     @property
     def pixel_addresses(self) -> np.ndarray:
@@ -92,13 +94,14 @@ class FrameRecord:
 @dataclass
 class CoincidenceEvent:
     """A single coincidence between one photon on each sensor."""
+
     row_a: int
     col_a: int
     tdc_a: int
     row_b: int
     col_b: int
     tdc_b: int
-    delta_tdc: int             # tdc_a - tdc_b
+    delta_tdc: int  # tdc_a - tdc_b
 
     @property
     def is_spatial_match(self) -> bool:
@@ -117,10 +120,11 @@ class CoincidenceEvent:
 @dataclass
 class FramePairRecord:
     """A matched frame pair from both sensors with coincidence analysis."""
+
     frame_a: FrameRecord
     frame_b: FrameRecord
     coincidences: List[CoincidenceEvent] = field(default_factory=list)
-    tdc_window: int = 10       # TDC codes (×205 ps ≈ 2 ns default)
+    tdc_window: int = 10  # TDC codes (×205 ps ≈ 2 ns default)
 
     @property
     def n_coincidences(self) -> int:
@@ -154,182 +158,219 @@ class FramePairRecord:
             'coincidence' — at least one TDC-matched pair found
         """
         if self.frame_a.is_empty and self.frame_b.is_empty:
-            return 'empty'
+            return "empty"
         if self.frame_a.is_empty:
-            return 'single_b'
+            return "single_b"
         if self.frame_b.is_empty:
-            return 'single_a'
+            return "single_a"
         if self.is_coincident:
-            return 'coincidence'
-        return 'no_coinc'
+            return "coincidence"
+        return "no_coinc"
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# Frame Store — indexed random-access storage
+# Frame Store — bulk array storage with lazy frame construction
 # ═══════════════════════════════════════════════════════════════════════════════
+
+
+class _SensorData:
+    """
+    Bulk storage for one sensor's frame data. Stores raw NumPy arrays
+    and constructs FrameRecord objects on demand — never in a loop.
+    Ingesting millions of frames takes milliseconds.
+    """
+
+    __slots__ = (
+        "frame_ids",
+        "timestamps",
+        "pixel_counts",
+        "rows",
+        "cols",
+        "tdcs",
+        "offsets",
+        "n_frames",
+        "sensor_id",
+    )
+
+    def __init__(self, sensor_id: int):
+        self.sensor_id = sensor_id
+        self.n_frames = 0
+        self.frame_ids = np.array([], dtype=np.uint32)
+        self.timestamps = np.array([], dtype=np.uint64)
+        self.pixel_counts = np.array([], dtype=np.uint32)
+        self.rows = np.array([], dtype=np.uint8)
+        self.cols = np.array([], dtype=np.uint8)
+        self.tdcs = np.array([], dtype=np.uint8)
+        self.offsets = np.array([0], dtype=np.int64)
+
+    def append(self, frame_ids, timestamps, pixel_counts, rows, cols, tdcs):
+        """Append a batch of frames. Just numpy concatenation — no per-frame loop."""
+        self.frame_ids = np.concatenate([self.frame_ids, frame_ids])
+        self.timestamps = np.concatenate([self.timestamps, timestamps])
+        self.pixel_counts = np.concatenate([self.pixel_counts, pixel_counts])
+        self.rows = np.concatenate([self.rows, rows])
+        self.cols = np.concatenate([self.cols, cols])
+        self.tdcs = np.concatenate([self.tdcs, tdcs])
+        self.offsets = np.concatenate([[0], np.cumsum(self.pixel_counts)]).astype(
+            np.int64
+        )
+        self.n_frames = len(self.frame_ids)
+
+    def get_frame(self, index: int) -> Optional[FrameRecord]:
+        """Construct a single FrameRecord on demand from bulk arrays."""
+        if index < 0 or index >= self.n_frames:
+            return None
+        s = int(self.offsets[index])
+        e = int(self.offsets[index + 1])
+        n = e - s
+        return FrameRecord(
+            frame_id=int(self.frame_ids[index]),
+            timestamp=int(self.timestamps[index]),
+            n_photons=n,
+            rows=self.rows[s:e] if n > 0 else np.array([], dtype=np.uint8),
+            cols=self.cols[s:e] if n > 0 else np.array([], dtype=np.uint8),
+            tdcs=self.tdcs[s:e] if n > 0 else np.array([], dtype=np.uint8),
+            sensor_id=self.sensor_id,
+        )
+
+    def clear(self):
+        self.__init__(self.sensor_id)
+
 
 class FrameStore:
     """
-    Stores parsed frames for random access by frame_id or sequential index.
+    Stores parsed frames for random access by sequential index.
 
-    The store maintains two parallel lists (sensor A and sensor B) and a
-    lookup table from frame_id to list index. During live acquisition, frames
-    are appended as they arrive. For offline analysis, all frames from .bin
-    files are loaded at once.
+    Uses bulk NumPy array storage internally — ingesting millions of frames
+    takes milliseconds. FrameRecord objects are constructed lazily only when
+    a specific frame is requested (e.g., by the frame browser navigation).
 
-    Memory: each frame with N photons costs ~(40 + 3N) bytes.
-    At 50 photons/frame average, 1M frames ≈ 190 MB — manageable.
-    For longer acquisitions, configure max_frames to use a ring buffer.
+    Memory footprint: ~15 bytes per photon event + ~12 bytes per frame header.
+    At 4 photons/frame average, 2M frames ≈ ~145 MB.
     """
 
     def __init__(self, max_frames: int = 0):
+        self.max_frames = max_frames  # 0 = unlimited
+        self._data_a = _SensorData(sensor_id=1)
+        self._data_b = _SensorData(sensor_id=2)
+        self._matched_pairs: Optional[np.ndarray] = None
+
+    def add_frames_from_data(
+        self,
+        sensor_id: int,
+        frame_ids: np.ndarray,
+        timestamps: np.ndarray,
+        pixel_counts: np.ndarray,
+        rows: np.ndarray,
+        cols: np.ndarray,
+        tdcs: np.ndarray,
+    ):
         """
-        Args:
-            max_frames: maximum frames to keep per sensor.
-                        0 = unlimited (store everything).
-                        >0 = ring buffer, oldest frames discarded.
+        Ingest parsed frame data into the store. This is fast — just
+        numpy array concatenation, no per-frame Python object creation.
         """
-        self.max_frames = max_frames
-
-        # Frame storage
-        self._frames_a: List[FrameRecord] = []
-        self._frames_b: List[FrameRecord] = []
-
-        # Frame ID → index lookup
-        self._id_to_idx_a: Dict[int, int] = {}
-        self._id_to_idx_b: Dict[int, int] = {}
-
-        # Matched pair cache (lazy, computed on demand)
-        self._matched_pairs: Optional[List[Tuple[int, int]]] = None
-
-    def add_frames_from_data(self, sensor_id: int,
-                              frame_ids: np.ndarray,
-                              timestamps: np.ndarray,
-                              pixel_counts: np.ndarray,
-                              rows: np.ndarray,
-                              cols: np.ndarray,
-                              tdcs: np.ndarray):
-        """
-        Ingest parsed frame data (from BinaryParser output) into the store.
-        This is the bridge between the acquisition pipeline and frame-level analysis.
-        """
-        store = self._frames_a if sensor_id == 1 else self._frames_b
-        id_map = self._id_to_idx_a if sensor_id == 1 else self._id_to_idx_b
-
-        offset = 0
-        for i in range(len(frame_ids)):
-            n = int(pixel_counts[i])
-            frame = FrameRecord(
-                frame_id=int(frame_ids[i]),
-                timestamp=int(timestamps[i]),
-                n_photons=n,
-                rows=rows[offset:offset + n].copy() if n > 0 else np.array([], dtype=np.uint8),
-                cols=cols[offset:offset + n].copy() if n > 0 else np.array([], dtype=np.uint8),
-                tdcs=tdcs[offset:offset + n].copy() if n > 0 else np.array([], dtype=np.uint8),
-                sensor_id=sensor_id,
-            )
-            offset += n
-
-            # Ring buffer eviction
-            if self.max_frames > 0 and len(store) >= self.max_frames:
-                evicted = store.pop(0)
-                id_map.pop(evicted.frame_id, None)
-                # Rebuild indices (expensive — use deque for production)
-                id_map.clear()
-                for j, f in enumerate(store):
-                    id_map[f.frame_id] = j
-
-            idx = len(store)
-            store.append(frame)
-            id_map[frame.frame_id] = idx
-
-        # Invalidate matched pair cache
+        data = self._data_a if sensor_id == 1 else self._data_b
+        data.append(frame_ids, timestamps, pixel_counts, rows, cols, tdcs)
         self._matched_pairs = None
 
     @property
     def n_frames_a(self) -> int:
-        return len(self._frames_a)
+        return self._data_a.n_frames
 
     @property
     def n_frames_b(self) -> int:
-        return len(self._frames_b)
+        return self._data_b.n_frames
 
     def get_frame_a(self, index: int) -> Optional[FrameRecord]:
-        """Get sensor A frame by sequential index."""
-        if 0 <= index < len(self._frames_a):
-            return self._frames_a[index]
-        return None
+        """Get sensor A frame by sequential index (constructs on demand)."""
+        return self._data_a.get_frame(index)
 
     def get_frame_b(self, index: int) -> Optional[FrameRecord]:
-        """Get sensor B frame by sequential index."""
-        if 0 <= index < len(self._frames_b):
-            return self._frames_b[index]
-        return None
+        """Get sensor B frame by sequential index (constructs on demand)."""
+        return self._data_b.get_frame(index)
 
     def get_frame_by_id(self, frame_id: int, sensor_id: int) -> Optional[FrameRecord]:
-        """Get a frame by its frame_id."""
-        id_map = self._id_to_idx_a if sensor_id == 1 else self._id_to_idx_b
-        idx = id_map.get(frame_id)
-        if idx is not None:
-            store = self._frames_a if sensor_id == 1 else self._frames_b
-            return store[idx]
+        """Get a frame by its frame_id (binary search on sorted IDs)."""
+        data = self._data_a if sensor_id == 1 else self._data_b
+        if data.n_frames == 0:
+            return None
+        idx = np.searchsorted(data.frame_ids, frame_id)
+        if idx < data.n_frames and data.frame_ids[idx] == frame_id:
+            return data.get_frame(int(idx))
         return None
 
-    def get_matched_pair(self, pair_index: int) -> Optional[Tuple[FrameRecord, FrameRecord]]:
+    def get_matched_pair(
+        self, pair_index: int
+    ) -> Optional[Tuple[FrameRecord, FrameRecord]]:
         """
         Get the N-th matched frame pair (frames with identical timestamps).
-        Builds the match list on first call.
+        Builds the match index on first call using raw timestamp arrays.
         """
         pairs = self._get_or_build_matched_pairs()
-        if 0 <= pair_index < len(pairs):
-            idx_a, idx_b = pairs[pair_index]
-            return self._frames_a[idx_a], self._frames_b[idx_b]
-        return None
+        if pairs is None or pair_index < 0 or pair_index >= len(pairs):
+            return None
+        idx_a, idx_b = int(pairs[pair_index, 0]), int(pairs[pair_index, 1])
+        return self._data_a.get_frame(idx_a), self._data_b.get_frame(idx_b)
 
     @property
     def n_matched_pairs(self) -> int:
-        return len(self._get_or_build_matched_pairs())
+        pairs = self._get_or_build_matched_pairs()
+        return len(pairs) if pairs is not None else 0
 
-    def _get_or_build_matched_pairs(self) -> List[Tuple[int, int]]:
-        """Build or return cached matched pair list."""
+    def _get_or_build_matched_pairs(self) -> Optional[np.ndarray]:
+        """Build or return cached matched pair index. Merge-sort walk on raw arrays."""
         if self._matched_pairs is not None:
             return self._matched_pairs
 
-        # Merge-sort match by timestamp (same algorithm as FrameMatcher)
-        pairs = []
-        i, j = 0, 0
-        fa, fb = self._frames_a, self._frames_b
+        ts_a = self._data_a.timestamps
+        ts_b = self._data_b.timestamps
 
-        while i < len(fa) and j < len(fb):
-            if fa[i].timestamp == fb[j].timestamp:
-                pairs.append((i, j))
+        if len(ts_a) == 0 or len(ts_b) == 0:
+            self._matched_pairs = np.empty((0, 2), dtype=np.int64)
+            return self._matched_pairs
+
+        max_pairs = min(len(ts_a), len(ts_b))
+        pairs = np.empty((max_pairs, 2), dtype=np.int64)
+        count = 0
+        i, j = 0, 0
+
+        while i < len(ts_a) and j < len(ts_b):
+            if ts_a[i] == ts_b[j]:
+                pairs[count, 0] = i
+                pairs[count, 1] = j
+                count += 1
                 i += 1
                 j += 1
-            elif fa[i].timestamp < fb[j].timestamp:
+            elif ts_a[i] < ts_b[j]:
                 i += 1
             else:
                 j += 1
 
-        self._matched_pairs = pairs
-        return pairs
+        self._matched_pairs = pairs[:count]
+        logger.info(
+            f"  Frame matching: {count:,} pairs from "
+            f"{len(ts_a):,} x {len(ts_b):,} frames"
+        )
+        return self._matched_pairs
 
-    def get_frame_range(self, sensor_id: int, start: int, end: int) -> List[FrameRecord]:
+    def get_frame_range(
+        self, sensor_id: int, start: int, end: int
+    ) -> List[FrameRecord]:
         """Get a range of frames [start, end) by sequential index."""
-        store = self._frames_a if sensor_id == 1 else self._frames_b
-        return store[start:end]
+        data = self._data_a if sensor_id == 1 else self._data_b
+        return [data.get_frame(i) for i in range(start, min(end, data.n_frames))]
 
     def clear(self):
         """Clear all stored frames."""
-        self._frames_a.clear()
-        self._frames_b.clear()
-        self._id_to_idx_a.clear()
-        self._id_to_idx_b.clear()
+        self._data_a.clear()
+        self._data_b.clear()
         self._matched_pairs = None
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # Frame Pair Analyzer — per-frame coincidence detection
 # ═══════════════════════════════════════════════════════════════════════════════
+
 
 class FramePairAnalyzer:
     """
@@ -343,8 +384,7 @@ class FramePairAnalyzer:
     across millions of frames — but here you can inspect every single event.
     """
 
-    def __init__(self, tdc_window: int = 10,
-                 pixel_mask_b: Optional[np.ndarray] = None):
+    def __init__(self, tdc_window: int = 10, pixel_mask_b: Optional[np.ndarray] = None):
         """
         Args:
             tdc_window: half-width of the coincidence window in TDC codes.
@@ -391,16 +431,23 @@ class FramePairAnalyzer:
                 delta = ta - tb
 
                 if abs(delta) <= self.tdc_window:
-                    result.coincidences.append(CoincidenceEvent(
-                        row_a=int(ra), col_a=int(ca), tdc_a=ta,
-                        row_b=int(rb), col_b=int(cb), tdc_b=tb,
-                        delta_tdc=delta,
-                    ))
+                    result.coincidences.append(
+                        CoincidenceEvent(
+                            row_a=int(ra),
+                            col_a=int(ca),
+                            tdc_a=ta,
+                            row_b=int(rb),
+                            col_b=int(cb),
+                            tdc_b=tb,
+                            delta_tdc=delta,
+                        )
+                    )
 
         return result
 
-    def analyze_range(self, store: FrameStore,
-                       start_pair: int, end_pair: int) -> List[FramePairRecord]:
+    def analyze_range(
+        self, store: FrameStore, start_pair: int, end_pair: int
+    ) -> List[FramePairRecord]:
         """Analyze a range of matched frame pairs."""
         results = []
         for i in range(start_pair, min(end_pair, store.n_matched_pairs)):
@@ -414,6 +461,7 @@ class FramePairAnalyzer:
 # ═══════════════════════════════════════════════════════════════════════════════
 # Coincidence Tracker — running statistics
 # ═══════════════════════════════════════════════════════════════════════════════
+
 
 class CoincidenceTracker:
     """
@@ -471,15 +519,15 @@ class CoincidenceTracker:
         self.total_pairs += 1
 
         cls = result.classification
-        if cls == 'empty':
+        if cls == "empty":
             self.n_empty += 1
-        elif cls == 'single_a':
+        elif cls == "single_a":
             self.n_single_a += 1
-        elif cls == 'single_b':
+        elif cls == "single_b":
             self.n_single_b += 1
-        elif cls == 'no_coinc':
+        elif cls == "no_coinc":
             self.n_no_coinc += 1
-        elif cls == 'coincidence':
+        elif cls == "coincidence":
             self.n_coinc += 1
             self.total_coincidences += result.n_coincidences
             self.coincident_frame_indices.append(pair_index)
@@ -554,24 +602,27 @@ class CoincidenceTracker:
         p_acc = 1024 * p_a * p_b * tdc_fraction
 
         if p_acc == 0:
-            return float('inf') if self.coincidence_rate > 0 else 0.0
+            return float("inf") if self.coincidence_rate > 0 else 0.0
 
         return self.coincidence_rate / p_acc
 
     @property
     def classification_summary(self) -> Dict[str, int]:
         return {
-            'empty': self.n_empty,
-            'single_a': self.n_single_a,
-            'single_b': self.n_single_b,
-            'no_coinc': self.n_no_coinc,
-            'coincidence': self.n_coinc,
+            "empty": self.n_empty,
+            "single_a": self.n_single_a,
+            "single_b": self.n_single_b,
+            "no_coinc": self.n_no_coinc,
+            "coincidence": self.n_coinc,
         }
 
     @property
     def classification_fractions(self) -> Dict[str, float]:
         if self.total_pairs == 0:
-            return {k: 0.0 for k in ['empty', 'single_a', 'single_b', 'no_coinc', 'coincidence']}
+            return {
+                k: 0.0
+                for k in ["empty", "single_a", "single_b", "no_coinc", "coincidence"]
+            }
         return {k: v / self.total_pairs for k, v in self.classification_summary.items()}
 
     def get_summary_text(self) -> str:
@@ -579,24 +630,35 @@ class CoincidenceTracker:
         frac = self.classification_fractions
         return (
             f"Analyzed {self.total_pairs:,} matched frame pairs\n"
+            f"\n"
+            f"Frame classification:\n"
             f"  Empty:       {self.n_empty:>8,}  ({frac['empty']:.1%})\n"
             f"  Single A:    {self.n_single_a:>8,}  ({frac['single_a']:.1%})\n"
             f"  Single B:    {self.n_single_b:>8,}  ({frac['single_b']:.1%})\n"
             f"  Both, no Δt: {self.n_no_coinc:>8,}  ({frac['no_coinc']:.1%})\n"
-            f"  Coincidence: {self.n_coinc:>8,}  ({frac['coincidence']:.1%})\n"
+            f"  TDC match:   {self.n_coinc:>8,}  ({frac['coincidence']:.1%})\n"
             f"\n"
-            f"  Total coincidence events: {self.total_coincidences:,}\n"
+            f"TDC-matched pair statistics:\n"
+            f"  Total TDC-matched pairs: {self.total_coincidences:,}\n"
+            f"  (includes both genuine entangled pairs and accidental\n"
+            f"   matches from unrelated photons with similar TDC codes)\n"
+            f"\n"
             f"  Mean photons/frame: A={self.mean_photons_a:.2f}, B={self.mean_photons_b:.2f}\n"
-            f"  Coincidence rate: {self.coincidence_rate:.6f}\n"
+            f"  Frame match rate: {self.coincidence_rate:.6f}\n"
             f"  Rolling rate ({len(self._recent_coinc)} frames): "
             f"{self.rolling_coincidence_rate:.6f}\n"
+            f"\n"
+            f"Signal quality:\n"
             f"  CAR: {self.coincidence_to_accidentals_ratio:.1f}\n"
+            f"  (CAR > 1: genuine correlations present)\n"
+            f"  (CAR > 10: strong signal for CPI reconstruction)\n"
         )
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # Frame Exporter
 # ═══════════════════════════════════════════════════════════════════════════════
+
 
 class FrameExporter:
     """Export individual frames or ranges to CSV or HDF5."""
@@ -611,7 +673,7 @@ class FrameExporter:
             f"# N_photons: {frame.n_photons}\n"
             f"row,col,tdc\n"
         )
-        with open(path, 'w') as f:
+        with open(path, "w") as f:
             f.write(header)
             for i in range(frame.n_photons):
                 f.write(f"{frame.rows[i]},{frame.cols[i]},{frame.tdcs[i]}\n")
@@ -619,12 +681,16 @@ class FrameExporter:
     @staticmethod
     def pair_to_csv(pair: FramePairRecord, path: str):
         """Export a matched frame pair with coincidence analysis."""
-        with open(path, 'w') as f:
+        with open(path, "w") as f:
             f.write(f"# Matched Frame Pair Analysis\n")
-            f.write(f"# Frame A ID: {pair.frame_a.frame_id}, "
-                    f"Timestamp: {pair.frame_a.timestamp}\n")
-            f.write(f"# Frame B ID: {pair.frame_b.frame_id}, "
-                    f"Timestamp: {pair.frame_b.timestamp}\n")
+            f.write(
+                f"# Frame A ID: {pair.frame_a.frame_id}, "
+                f"Timestamp: {pair.frame_a.timestamp}\n"
+            )
+            f.write(
+                f"# Frame B ID: {pair.frame_b.frame_id}, "
+                f"Timestamp: {pair.frame_b.timestamp}\n"
+            )
             f.write(f"# Classification: {pair.classification}\n")
             f.write(f"# Coincidences: {pair.n_coincidences}\n")
             f.write(f"# TDC window: ±{pair.tdc_window} codes\n\n")
@@ -632,32 +698,39 @@ class FrameExporter:
             f.write("## Sensor A photons\n")
             f.write("row,col,tdc\n")
             for i in range(pair.frame_a.n_photons):
-                f.write(f"{pair.frame_a.rows[i]},{pair.frame_a.cols[i]},"
-                        f"{pair.frame_a.tdcs[i]}\n")
+                f.write(
+                    f"{pair.frame_a.rows[i]},{pair.frame_a.cols[i]},"
+                    f"{pair.frame_a.tdcs[i]}\n"
+                )
 
             f.write("\n## Sensor B photons\n")
             f.write("row,col,tdc\n")
             for i in range(pair.frame_b.n_photons):
-                f.write(f"{pair.frame_b.rows[i]},{pair.frame_b.cols[i]},"
-                        f"{pair.frame_b.tdcs[i]}\n")
+                f.write(
+                    f"{pair.frame_b.rows[i]},{pair.frame_b.cols[i]},"
+                    f"{pair.frame_b.tdcs[i]}\n"
+                )
 
             if pair.coincidences:
                 f.write("\n## Coincidences\n")
                 f.write("row_a,col_a,tdc_a,row_b,col_b,tdc_b,delta_tdc\n")
                 for c in pair.coincidences:
-                    f.write(f"{c.row_a},{c.col_a},{c.tdc_a},"
-                            f"{c.row_b},{c.col_b},{c.tdc_b},{c.delta_tdc}\n")
+                    f.write(
+                        f"{c.row_a},{c.col_a},{c.tdc_a},"
+                        f"{c.row_b},{c.col_b},{c.tdc_b},{c.delta_tdc}\n"
+                    )
 
     @staticmethod
-    def range_to_hdf5(store: FrameStore, analyzer: FramePairAnalyzer,
-                       start: int, end: int, path: str):
+    def range_to_hdf5(
+        store: FrameStore, analyzer: FramePairAnalyzer, start: int, end: int, path: str
+    ):
         """Export a range of matched frame pairs to HDF5."""
         import h5py
 
-        with h5py.File(path, 'w') as f:
-            f.attrs['start_pair'] = start
-            f.attrs['end_pair'] = end
-            f.attrs['tdc_window'] = analyzer.tdc_window
+        with h5py.File(path, "w") as f:
+            f.attrs["start_pair"] = start
+            f.attrs["end_pair"] = end
+            f.attrs["tdc_window"] = analyzer.tdc_window
 
             for i in range(start, min(end, store.n_matched_pairs)):
                 pair = store.get_matched_pair(i)
@@ -666,18 +739,18 @@ class FrameExporter:
                 fa, fb = pair
                 result = analyzer.analyze(fa, fb)
 
-                grp = f.create_group(f'pair_{i:06d}')
-                grp.attrs['frame_id_a'] = fa.frame_id
-                grp.attrs['frame_id_b'] = fb.frame_id
-                grp.attrs['timestamp'] = fa.timestamp
-                grp.attrs['classification'] = result.classification
-                grp.attrs['n_coincidences'] = result.n_coincidences
+                grp = f.create_group(f"pair_{i:06d}")
+                grp.attrs["frame_id_a"] = fa.frame_id
+                grp.attrs["frame_id_b"] = fb.frame_id
+                grp.attrs["timestamp"] = fa.timestamp
+                grp.attrs["classification"] = result.classification
+                grp.attrs["n_coincidences"] = result.n_coincidences
 
                 if fa.n_photons > 0:
-                    grp.create_dataset('rows_a', data=fa.rows)
-                    grp.create_dataset('cols_a', data=fa.cols)
-                    grp.create_dataset('tdcs_a', data=fa.tdcs)
+                    grp.create_dataset("rows_a", data=fa.rows)
+                    grp.create_dataset("cols_a", data=fa.cols)
+                    grp.create_dataset("tdcs_a", data=fa.tdcs)
                 if fb.n_photons > 0:
-                    grp.create_dataset('rows_b', data=fb.rows)
-                    grp.create_dataset('cols_b', data=fb.cols)
-                    grp.create_dataset('tdcs_b', data=fb.tdcs)
+                    grp.create_dataset("rows_b", data=fb.rows)
+                    grp.create_dataset("cols_b", data=fb.cols)
+                    grp.create_dataset("tdcs_b", data=fb.tdcs)

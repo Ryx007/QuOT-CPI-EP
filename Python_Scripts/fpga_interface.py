@@ -104,6 +104,21 @@ class FPGAInterface(ABC):
         ...
 
     @abstractmethod
+    def read_register_timestamp(self) -> int:
+        """
+        Read the raw 64-bit timestamp counter register via WireOut.
+        This reads the FPGA's free-running counter directly — it increments
+        at 100 MHz from the SuperAlice clock regardless of whether
+        acquisition is running. Returns the uint64 counter value.
+        """
+        ...
+
+    @abstractmethod
+    def read_all_wireouts(self) -> dict:
+        """Read all 32 WireOut registers (0x20–0x3F). Returns {addr: value}."""
+        ...
+
+    @abstractmethod
     def set_wire(self, addr: int, value: int, mask: int = 0xFFFFFFFF):
         """Set a WireIn value."""
         ...
@@ -200,13 +215,28 @@ class FPGABoard(FPGAInterface):
                 return False
 
             self._serial = self._dev.GetSerialNumber()
-            info = ok.okTDeviceInfo()
-            self._dev.GetDeviceInfo(info)
-            logger.info(
-                f"Opened {info.productName} "
-                f"(serial={self._serial}, "
-                f"firmware={info.firmwareMajor}.{info.firmwareMinor})"
-            )
+
+            # Device info — attribute names vary across SDK versions
+            try:
+                info = ok.okTDeviceInfo()
+                self._dev.GetDeviceInfo(info)
+                # Try different attribute name conventions
+                product = getattr(info, 'productName',
+                          getattr(info, 'szProductName',
+                          getattr(info, 'product_name', 'unknown')))
+                fw_major = getattr(info, 'firmwareMajor',
+                           getattr(info, 'nFirmwareMajor',
+                           getattr(info, 'firmware_major', '?')))
+                fw_minor = getattr(info, 'firmwareMinor',
+                           getattr(info, 'nFirmwareMinor',
+                           getattr(info, 'firmware_minor', '?')))
+                logger.info(
+                    f"Opened {product} "
+                    f"(serial={self._serial}, firmware={fw_major}.{fw_minor})"
+                )
+            except Exception as e:
+                logger.info(f"Opened device (serial={self._serial}, info unavailable: {e})")
+
             self._opened = True
             return True
 
@@ -281,6 +311,22 @@ class FPGABoard(FPGAInterface):
             fifo_out_empty=bool(flags & StatusFlags.FIFO_OUT_EMPTY),
             fifo_in_empty=bool(flags & StatusFlags.FIFO_IN_EMPTY),
         )
+
+    def read_register_timestamp(self) -> int:
+        with self._lock:
+            if not self._dev:
+                return 0
+            self._dev.UpdateWireOuts()
+            lo = self._dev.GetWireOutValue(self._ep.WIRE_OUT_TIMESTAMP_LO)
+            hi = self._dev.GetWireOutValue(self._ep.WIRE_OUT_TIMESTAMP_HI)
+        return (hi << 32) | lo
+
+    def read_all_wireouts(self) -> dict:
+        with self._lock:
+            if not self._dev:
+                return {}
+            self._dev.UpdateWireOuts()
+            return {addr: self._dev.GetWireOutValue(addr) for addr in range(0x20, 0x40)}
 
     def set_wire(self, addr: int, value: int, mask: int = 0xFFFFFFFF):
         with self._lock:
@@ -509,6 +555,17 @@ class MockFPGABoard(FPGAInterface):
             data_rate_MBs=self._photon_rate * 3 * 100000 / 1e6 if self._running else 0,
         )
 
+    def read_register_timestamp(self) -> int:
+        """Return simulated counter value from the shared SuperAlice clock."""
+        elapsed = time.time() - _get_mock_clock_origin()
+        return int(elapsed * 1e8)  # 100 MHz = 10 ns per tick
+
+    def read_all_wireouts(self) -> dict:
+        ts = self.read_register_timestamp()
+        return {0x20: 0xF0F00018, 0x21: self._frame_counter,
+                0x22: ts & 0xFFFFFFFF, 0x23: (ts >> 32) & 0xFFFFFFFF,
+                **{a: 0 for a in range(0x24, 0x40)}}
+
     def set_wire(self, addr, value, mask=0xFFFFFFFF):
         logger.debug(f"Mock SetWireIn(0x{addr:02X}, 0x{value:04X})")
 
@@ -564,49 +621,98 @@ class BoardManager:
         Returns the number of boards successfully opened.
         """
         if self.mock:
-            _reset_mock_clock()  # shared clock origin for both mock sensors
+            _reset_mock_clock()
             self.board_a = MockFPGABoard(
                 sensor_id=1, photon_rate=50.0, config=self.config
             )
             self.board_b = MockFPGABoard(
                 sensor_id=2, photon_rate=50.0, config=self.config,
-                stuck_pixel=(16, 24)  # simulate the known stuck pixel
+                stuck_pixel=(16, 24)
             )
             self.board_a.open()
             self.board_b.open()
+            logger.info("Mock mode: 2 simulated sensors active")
             return 2
 
         # Real hardware: enumerate via FrontPanel SDK
         try:
             import ok
-            devices = ok.FrontPanelDevices()
-            count = devices.GetCount()
-            logger.info(f"Found {count} Opal Kelly device(s)")
-
-            if count == 0:
-                return 0
-
-            # Open first device as Sensor 1
-            serial_a = self.config.board_a_serial or devices.GetSerial(0)
-            self.board_a = FPGABoard(serial=serial_a, config=self.config)
-            if not self.board_a.open():
-                self.board_a = None
-                return 0
-
-            # Open second device as Sensor 2 if available
-            if count >= 2:
-                serial_b = self.config.board_b_serial or devices.GetSerial(1)
-                self.board_b = FPGABoard(serial=serial_b, config=self.config)
-                if not self.board_b.open():
-                    self.board_b = None
-                    return 1
-
-            return count
-
+            logger.info("Opal Kelly FrontPanel SDK found")
         except ImportError:
-            logger.error("Opal Kelly SDK not installed — falling back to mock mode")
+            logger.error(
+                "Opal Kelly FrontPanel Python SDK is not installed.\n"
+                "  The LabView program uses a separate DLL wrapper and does NOT\n"
+                "  install the Python module. You need to install it manually:\n"
+                "\n"
+                "  1. Find the SDK wheel file at:\n"
+                "     C:\\Program Files\\Opal Kelly\\FrontPanelUSB\\API\\Python\\x64\\\n"
+                "     (look for a file named ok-*.whl)\n"
+                "\n"
+                "  2. Install it:\n"
+                "     pip install \"C:\\Program Files\\Opal Kelly\\FrontPanelUSB\\API\\Python\\x64\\ok-*.whl\"\n"
+                "\n"
+                "  3. If the SDK is not installed at all, download it from:\n"
+                "     https://pins.opalkelly.com (requires Opal Kelly account)\n"
+                "\n"
+                "  Falling back to mock mode (simulated sensors)."
+            )
             self.mock = True
             return self.discover_and_open()
+
+        try:
+            devices = ok.FrontPanelDevices()
+            count = devices.GetCount()
+        except Exception as e:
+            logger.error(f"Failed to enumerate Opal Kelly devices: {e}")
+            return 0
+
+        if count == 0:
+            logger.warning(
+                "No Opal Kelly devices found. Check that:\n"
+                "  1. The SuperEllen sensor USB cable(s) are connected to this PC\n"
+                "  2. The LabView program is NOT running (it locks the USB device)\n"
+                "  3. The device appears in Device Manager under 'Opal Kelly' devices\n"
+                "  4. The FrontPanel driver is installed (comes with the SDK)"
+            )
+            return 0
+
+        logger.info(f"Found {count} Opal Kelly device(s):")
+        for i in range(count):
+            serial = devices.GetSerial(i)
+            logger.info(f"  Device {i}: serial={serial}")
+
+        # Open first device as Sensor 1
+        serial_a = self.config.board_a_serial or devices.GetSerial(0)
+        self.board_a = FPGABoard(serial=serial_a, config=self.config)
+        if not self.board_a.open():
+            self.board_a = None
+            return 0
+
+        # Open second device as Sensor 2 if available
+        if count >= 2:
+            serial_b = self.config.board_b_serial or devices.GetSerial(1)
+            self.board_b = FPGABoard(serial=serial_b, config=self.config)
+            if not self.board_b.open():
+                self.board_b = None
+                logger.warning(
+                    "Only 1 of 2 boards opened successfully.\n"
+                    "  Single-sensor mode active. Sync monitor will show\n"
+                    "  Sensor A data only."
+                )
+                return 1
+            logger.info(
+                "Both sensors connected to this PC.\n"
+                "  Sync monitor will show live cross-sensor matching.\n"
+                "  START will activate both sensors simultaneously."
+            )
+        else:
+            logger.info(
+                "Single sensor detected on this PC.\n"
+                "  For dual-sensor sync monitoring, connect both sensors\n"
+                "  to this PC (on separate USB host controllers)."
+            )
+
+        return count
 
     def close_all(self):
         if self.board_a:

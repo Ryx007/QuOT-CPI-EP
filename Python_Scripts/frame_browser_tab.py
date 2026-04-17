@@ -22,40 +22,44 @@ Layout:
 """
 
 import numpy as np
-
-from PySide6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QGroupBox,
-    QPushButton, QLabel, QSpinBox, QSlider, QTextEdit, QSplitter,
-    QComboBox, QCheckBox, QProgressBar, QFrame
-)
-from PySide6.QtCore import Qt, Signal, Slot, QTimer
-
 import pyqtgraph as pg
-
 from frame_analysis import (
-    FrameStore, FramePairAnalyzer, CoincidenceTracker,
-    FramePairRecord, FrameExporter
+    CoincidenceTracker,
+    FrameExporter,
+    FramePairAnalyzer,
+    FramePairRecord,
+    FrameStore,
+)
+from PySide6.QtCore import Qt, QTimer, Signal, Slot
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QFrame,
+    QGridLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QLabel,
+    QProgressBar,
+    QPushButton,
+    QSlider,
+    QSpinBox,
+    QSplitter,
+    QTextEdit,
+    QVBoxLayout,
+    QWidget,
 )
 
 
 class FrameBrowserTab(QWidget):
-    """
-    Frame-level analysis tab for the SuperEllen CPI GUI.
-
-    Can operate in two modes:
-        1. Live mode: frames are added during acquisition, browser
-           updates in real time
-        2. Offline mode: all frames loaded from .bin files, full
-           random access available immediately
-    """
-
     # Emitted when user requests to export a frame pair
     export_requested = Signal(int)  # pair index
 
     def __init__(self, parent=None):
         super().__init__(parent)
 
-        self.frame_store = FrameStore(max_frames=500000)
+        self.frame_store = FrameStore(
+            max_frames=0
+        )  # unlimited — bulk storage is efficient
         self.analyzer = FramePairAnalyzer(tdc_window=10)
         self.tracker = CoincidenceTracker(window_size=10000)
 
@@ -135,7 +139,7 @@ class FrameBrowserTab(QWidget):
         self.map_a = pg.ImageView()
         self.map_a.ui.roiBtn.hide()
         self.map_a.ui.menuBtn.hide()
-        self.map_a.setColorMap(pg.colormap.get('viridis'))
+        self.map_a.setColorMap(pg.colormap.get("viridis"))
         sa_layout.addWidget(self.lbl_frame_a)
         sa_layout.addWidget(self.map_a)
         splitter.addWidget(sensor_a_widget)
@@ -148,7 +152,7 @@ class FrameBrowserTab(QWidget):
         self.map_b = pg.ImageView()
         self.map_b.ui.roiBtn.hide()
         self.map_b.ui.menuBtn.hide()
-        self.map_b.setColorMap(pg.colormap.get('magma'))
+        self.map_b.setColorMap(pg.colormap.get("magma"))
         sb_layout.addWidget(self.lbl_frame_b)
         sb_layout.addWidget(self.map_b)
         splitter.addWidget(sensor_b_widget)
@@ -197,16 +201,25 @@ class FrameBrowserTab(QWidget):
         class_widget = QGroupBox("Frame Classification")
         cw_layout = QVBoxLayout(class_widget)
         self.class_plot = pg.PlotWidget()
-        self.class_plot.setLabel('bottom', 'Category')
-        self.class_plot.setLabel('left', 'Count')
+        self.class_plot.setLabel("bottom", "Category")
+        self.class_plot.setLabel("left", "Count")
         self.class_bars = pg.BarGraphItem(
-            x=np.arange(5), height=np.zeros(5), width=0.6,
-            brushes=['#6b7280', '#22d3ee', '#c084fc', '#fbbf24', '#22c55e']
+            x=np.arange(5),
+            height=np.zeros(5),
+            width=0.6,
+            brushes=["#6b7280", "#22d3ee", "#c084fc", "#fbbf24", "#22c55e"],
         )
         self.class_plot.addItem(self.class_bars)
-        ticks = [[(0, 'Empty'), (1, 'Single A'), (2, 'Single B'),
-                  (3, 'No Δt'), (4, 'Coinc.')]]
-        self.class_plot.getAxis('bottom').setTicks(ticks)
+        ticks = [
+            [
+                (0, "Empty"),
+                (1, "Single A"),
+                (2, "Single B"),
+                (3, "No Δt"),
+                (4, "Coinc."),
+            ]
+        ]
+        self.class_plot.getAxis("bottom").setTicks(ticks)
         self.class_plot.setMaximumHeight(180)
         cw_layout.addWidget(self.class_plot)
         stats_splitter.addWidget(class_widget)
@@ -215,12 +228,12 @@ class FrameBrowserTab(QWidget):
         dtdc_widget = QGroupBox("Coincidence ΔT Histogram")
         dw_layout = QVBoxLayout(dtdc_widget)
         self.dtdc_plot = pg.PlotWidget()
-        self.dtdc_plot.setLabel('bottom', 'Δ TDC (codes, ×205 ps)')
-        self.dtdc_plot.setLabel('left', 'Counts')
-        self.dtdc_curve = self.dtdc_plot.plot(pen=pg.mkPen('#22c55e', width=2))
+        self.dtdc_plot.setLabel("bottom", "Δ TDC (codes, ×205 ps)")
+        self.dtdc_plot.setLabel("left", "Counts")
+        self.dtdc_curve = self.dtdc_plot.plot(pen=pg.mkPen("#22c55e", width=2))
         self.dtdc_plot.setMaximumHeight(180)
         # Add zero line
-        self.dtdc_plot.addLine(x=0, pen=pg.mkPen('#555', style=Qt.DashLine))
+        self.dtdc_plot.addLine(x=0, pen=pg.mkPen("#555", style=Qt.DashLine))
         dw_layout.addWidget(self.dtdc_plot)
         stats_splitter.addWidget(dtdc_widget)
 
@@ -230,7 +243,7 @@ class FrameBrowserTab(QWidget):
         self.spatial_map = pg.ImageView()
         self.spatial_map.ui.roiBtn.hide()
         self.spatial_map.ui.menuBtn.hide()
-        self.spatial_map.setColorMap(pg.colormap.get('inferno'))
+        self.spatial_map.setColorMap(pg.colormap.get("inferno"))
         self.spatial_map.setMaximumHeight(180)
         sw_layout.addWidget(self.spatial_map)
         stats_splitter.addWidget(spatial_widget)
@@ -242,7 +255,8 @@ class FrameBrowserTab(QWidget):
         self.btn_prev.clicked.connect(lambda: self._step(-1))
         self.btn_next.clicked.connect(lambda: self._step(1))
         self.btn_last.clicked.connect(
-            lambda: self._go_to_pair(self.frame_store.n_matched_pairs - 1))
+            lambda: self._go_to_pair(self.frame_store.n_matched_pairs - 1)
+        )
         self.spin_pair.valueChanged.connect(self._go_to_pair)
         self.btn_prev_coinc.clicked.connect(self._jump_prev_coincidence)
         self.btn_next_coinc.clicked.connect(self._jump_next_coincidence)
@@ -252,8 +266,9 @@ class FrameBrowserTab(QWidget):
 
     # ── Public interface for integration with acquisition pipeline ──
 
-    def ingest_data(self, sensor_id: int,
-                    frame_ids, timestamps, pixel_counts, rows, cols, tdcs):
+    def ingest_data(
+        self, sensor_id: int, frame_ids, timestamps, pixel_counts, rows, cols, tdcs
+    ):
         """
         Called by the main window when new data arrives from the acquisition
         worker. Feeds frames into the store for later browsing.
@@ -271,8 +286,13 @@ class FrameBrowserTab(QWidget):
 
         # Classification bars
         s = self.tracker.classification_summary
-        heights = [s['empty'], s['single_a'], s['single_b'],
-                   s['no_coinc'], s['coincidence']]
+        heights = [
+            s["empty"],
+            s["single_a"],
+            s["single_b"],
+            s["no_coinc"],
+            s["coincidence"],
+        ]
         self.class_bars.setOpts(height=np.array(heights, dtype=float))
 
         # Delta-TDC histogram
@@ -282,8 +302,7 @@ class FrameBrowserTab(QWidget):
         # Spatial map
         if self.tracker.spatial_coinc_map.any():
             self.spatial_map.setImage(
-                self.tracker.spatial_coinc_map.T,
-                autoLevels=True, autoRange=False
+                self.tracker.spatial_coinc_map.T, autoLevels=True, autoRange=False
             )
 
     # ── Navigation ──
@@ -342,11 +361,11 @@ class FrameBrowserTab(QWidget):
         # Classification label with color coding
         cls = result.classification
         color_map = {
-            'empty': '#6b7280',
-            'single_a': '#22d3ee',
-            'single_b': '#c084fc',
-            'no_coinc': '#fbbf24',
-            'coincidence': '#22c55e',
+            "empty": "#6b7280",
+            "single_a": "#22d3ee",
+            "single_b": "#c084fc",
+            "no_coinc": "#fbbf24",
+            "coincidence": "#22c55e",
         }
         self.lbl_classification.setText(f"Classification: {cls.upper()}")
         self.lbl_classification.setStyleSheet(
@@ -464,6 +483,7 @@ class FrameBrowserTab(QWidget):
                 self.progress.setValue(i + 1)
                 # Force UI update during long analysis
                 from PySide6.QtWidgets import QApplication
+
                 QApplication.processEvents()
 
         self.progress.setVisible(False)
@@ -476,10 +496,12 @@ class FrameBrowserTab(QWidget):
             return
 
         from PySide6.QtWidgets import QFileDialog
+
         path, _ = QFileDialog.getSaveFileName(
-            self, "Export Frame Pair",
+            self,
+            "Export Frame Pair",
             f"frame_pair_{self._current_pair_index:06d}.csv",
-            "CSV files (*.csv)"
+            "CSV files (*.csv)",
         )
         if path:
             FrameExporter.pair_to_csv(self._current_result, path)

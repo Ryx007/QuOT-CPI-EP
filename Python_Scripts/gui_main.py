@@ -3,11 +3,12 @@ SuperEllen CPI — Main GUI Application
 =======================================
 PySide6 + pyqtgraph GUI replicating the lvSuperEllenNew.vi LabView interface.
 
-Four tabs:
+Five tabs:
     1. Controls       — start/stop, timing, voltages, live heatmaps, histograms
     2. Photon counts  — time-series photon rate monitoring
-    3. Frame browser  — per-frame coincidence analysis and diagnostics
-    4. Advanced        — low-level DAC/trimmer/FIFO/sensor controls
+    3. Sync monitor   — live timestamp matching, frame loss, data rate asymmetry
+    4. Frame browser  — per-frame coincidence analysis and diagnostics
+    5. Advanced        — low-level DAC/trimmer/FIFO/sensor controls
 """
 
 import sys
@@ -39,6 +40,7 @@ from data_processor import (
     CoincidenceEngine, PixelMaskFilter
 )
 from frame_browser_tab import FrameBrowserTab
+from sync_monitor_tab import SyncMonitorTab
 
 logger = logging.getLogger(__name__)
 
@@ -702,10 +704,22 @@ class MainWindow(QMainWindow):
     Manages the acquisition worker thread and data processing pipeline.
     """
 
-    def __init__(self, config: Optional[SystemConfig] = None, mock: bool = True):
+    def __init__(self, config: Optional[SystemConfig] = None, mock: bool = True,
+                 board_manager: Optional['BoardManager'] = None,
+                 single_sensor: Optional[int] = None):
+        """
+        Args:
+            config: system configuration
+            mock: use simulated data
+            board_manager: pre-built BoardManager (if None, creates one internally)
+            single_sensor: None = dual-sensor mode (both sensors, sync monitor enabled)
+                           1 = single-sensor mode, Sensor 1 only (current two-PC workflow)
+                           2 = single-sensor mode, Sensor 2 only (current two-PC workflow)
+        """
         super().__init__()
         self.config = config or DEFAULT_CONFIG
         self.mock = mock
+        self.single_sensor = single_sensor  # None=dual, 1=sensor A only, 2=sensor B only
 
         # Processing state
         self.accum_a = FrameAccumulator()
@@ -713,8 +727,11 @@ class MainWindow(QMainWindow):
         self.coincidence = CoincidenceEngine()
         self.mask_b = PixelMaskFilter(self.config.pixel_mask.sensor_2_stuck_pixels)
 
-        # Board manager
-        self.board_mgr = BoardManager(self.config, mock=self.mock)
+        # Board manager — use provided one or create new
+        if board_manager is not None:
+            self.board_mgr = board_manager
+        else:
+            self.board_mgr = BoardManager(self.config, mock=self.mock)
 
         # Acquisition thread
         self._acq_thread: Optional[QThread] = None
@@ -731,11 +748,44 @@ class MainWindow(QMainWindow):
         self._connect_signals()
         self._start_display_timer()
 
-        # Auto-discover boards
-        n = self.board_mgr.discover_and_open()
-        self.statusBar().showMessage(
-            f"{'Mock mode' if self.mock else 'Hardware'}: "
-            f"{n} board(s) detected"
+        # Auto-discover boards only if no board_manager was provided
+        if board_manager is None:
+            n = self.board_mgr.discover_and_open()
+            if self.board_mgr.mock:
+                self.statusBar().showMessage(
+                    "Mock mode: 2 simulated sensors. "
+                    "Use --hardware for real sensors (requires Opal Kelly SDK)."
+                )
+            elif n == 0:
+                self.statusBar().showMessage(
+                    "No sensors found. Check USB connections and ensure "
+                    "LabView is closed (it locks the device)."
+                )
+            elif n == 1:
+                self.statusBar().showMessage(
+                    f"Hardware: 1 sensor connected "
+                    f"({self.board_mgr.board_a.serial_number}). "
+                    f"Sync monitor requires both sensors on this PC."
+                )
+            else:
+                self.statusBar().showMessage(
+                    f"Hardware: 2 sensors connected "
+                    f"(A={self.board_mgr.board_a.serial_number}, "
+                    f"B={self.board_mgr.board_b.serial_number}). "
+                    f"Ready for dual-sensor CPI acquisition."
+                )
+        else:
+            n_a = 1 if self.board_mgr.board_a else 0
+            n_b = 1 if self.board_mgr.board_b else 0
+            self.statusBar().showMessage(
+                f"{'Mock mode' if self.mock else 'Hardware'}: "
+                f"Sensor A={'ready' if n_a else 'none'}, "
+                f"Sensor B={'ready' if n_b else 'none'}"
+            )
+
+        # Give the sync monitor direct access to the boards for register polling
+        self.sync_monitor_tab.set_boards(
+            self.board_mgr.board_a, self.board_mgr.board_b
         )
 
     def _build_ui(self):
@@ -746,11 +796,13 @@ class MainWindow(QMainWindow):
         self.tabs = QTabWidget()
         self.controls_tab = ControlsTab()
         self.counts_tab = CountsTab()
+        self.sync_monitor_tab = SyncMonitorTab()
         self.frame_browser_tab = FrameBrowserTab()
         self.advanced_tab = AdvancedTab()
 
         self.tabs.addTab(self.controls_tab, "Controls")
         self.tabs.addTab(self.counts_tab, "Photon counts over time")
+        self.tabs.addTab(self.sync_monitor_tab, "Sync monitor")
         self.tabs.addTab(self.frame_browser_tab, "Frame browser")
         self.tabs.addTab(self.advanced_tab, "Advanced controls")
 
@@ -829,6 +881,7 @@ class MainWindow(QMainWindow):
         self.accum_a.reset()
         self.accum_b.reset()
         self.coincidence.reset()
+        self.sync_monitor_tab.reset()
 
         # Create worker and thread
         self._acq_thread = QThread()
@@ -880,6 +933,9 @@ class MainWindow(QMainWindow):
             self._frames_a_buffer += len(ids)
             # Feed into frame store for frame-level analysis
             self.frame_browser_tab.ingest_data(1, ids, ts, pc, rows, cols, tdcs)
+            # Feed into sync monitor (estimate raw bytes from parsed data)
+            raw_bytes = len(ids) * 16 + len(rows) * 3  # header + pixel data
+            self.sync_monitor_tab.update_sensor_a(ids, ts, pc, raw_bytes)
 
     @Slot(object)
     def _on_data_b(self, data):
@@ -890,6 +946,9 @@ class MainWindow(QMainWindow):
             self._frames_b_buffer += len(ids)
             # Feed into frame store for frame-level analysis
             self.frame_browser_tab.ingest_data(2, ids, ts, pc, rows, cols, tdcs)
+            # Feed into sync monitor
+            raw_bytes = len(ids) * 16 + len(rows) * 3
+            self.sync_monitor_tab.update_sensor_b(ids, ts, pc, raw_bytes)
 
     @Slot(object)
     def _on_status_a(self, status: BoardStatus):
@@ -948,6 +1007,10 @@ class MainWindow(QMainWindow):
         # Frame browser statistics (only refresh if that tab is visible)
         if self.tabs.currentWidget() is self.frame_browser_tab:
             self.frame_browser_tab.refresh_stats_display()
+
+        # Sync monitor (only refresh if visible)
+        if self.tabs.currentWidget() is self.sync_monitor_tab:
+            self.sync_monitor_tab.refresh_display()
 
     # ── Button handlers ──────────────────────────────────────────────────────
 
